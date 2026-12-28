@@ -110,3 +110,18 @@ dotnet run --project samples/Etcd.Configuration.API -f net10.0
 
 Both samples support either target framework. Install the corresponding ASP.NET Core
 runtime when running the API sample.
+
+## Publishing
+
+To publish a new version, update `Version` in `src/Etcd.Configuration/Etcd.Configuration.csproj`
+and merge the change into `master`. The
+[Publish NuGet workflow](https://github.com/beckjin/Etcd.Configuration/actions/workflows/publish-nuget.yml)
+builds and tests both targets before publishing the package and its symbols.
+Pull requests only build and test. A manual run on `master` can retry a release.
+NuGet skips package versions that already exist.
+
+The `nuget` GitHub environment allows deployments from `master` only. Its
+`NUGET_USER` variable holds the NuGet profile name. The
+[Trusted Publishing policy](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing)
+must match this repository, `publish-nuget.yml`, and the `nuget` environment.
+Limit the policy to new versions of `Etcd.Configuration`.
