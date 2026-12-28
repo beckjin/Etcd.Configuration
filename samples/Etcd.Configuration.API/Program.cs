@@ -1,24 +1,15 @@
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.Extensions.Hosting;
+using Etcd.Configuration;
+using Etcd.Configuration.API.ConfigOptions;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
-namespace Etcd.Configuration.API
-{
-    public class Program
-    {
-        public static void Main(string[] args)
-        {
-            CreateHostBuilder(args).Build().Run();
-        }
+var builder = WebApplication.CreateBuilder(args);
+builder.Configuration.AddEtcd(builder.Configuration.GetRequiredSection("etcd"), reloadOnChange: true);
+builder.Services.Configure<Namespace1Options>(builder.Configuration.GetSection("/namespace1/"));
+builder.Services.AddControllers();
 
-        public static IHostBuilder CreateHostBuilder(string[] args) =>
-            Host.CreateDefaultBuilder(args)
-                .ConfigureWebHostDefaults(webBuilder =>
-                {
-                    webBuilder.ConfigureAppConfiguration(builder =>
-                    {
-                        builder.AddEtcd(builder.Build().GetSection("etcd"), true);
-                    });
-                    webBuilder.UseStartup<Startup>();
-                });
-    }
-}
+var app = builder.Build();
+app.UseAuthorization();
+app.MapControllers();
+app.Run();

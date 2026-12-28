@@ -1,11 +1,9 @@
 ﻿using dotnet_etcd;
-using Etcdserverpb;
-using Grpc.Core;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading.Tasks;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 
 namespace Etcd.Configuration
 {
@@ -13,121 +11,135 @@ namespace Etcd.Configuration
     {
         private readonly EtcdOptions _etcdOptions;
         private readonly EtcdClient _etcdClient;
-        private readonly Metadata _headers;
+        private readonly X509Certificate2Collection _certificates = new();
+        private bool _disposed;
+
         public EtcdConfigurationRepository(EtcdOptions etcdOptions)
         {
-            if (string.IsNullOrEmpty(etcdOptions.ConnectionString))
+            ArgumentNullException.ThrowIfNull(etcdOptions);
+            ArgumentException.ThrowIfNullOrWhiteSpace(etcdOptions.ConnectionString);
+            if (etcdOptions.PrefixKeys is not { Count: > 0 })
             {
-                throw new ArgumentNullException($"{nameof(etcdOptions.ConnectionString)} can't be null");
+                throw new ArgumentException("At least one prefix key is required.", nameof(etcdOptions.PrefixKeys));
             }
 
-            if (etcdOptions.PrefixKeys == null || !etcdOptions.PrefixKeys.Any())
+            if (string.IsNullOrWhiteSpace(etcdOptions.ClientCert) != string.IsNullOrWhiteSpace(etcdOptions.ClientKey))
             {
-                throw new ArgumentNullException($"{nameof(etcdOptions.PrefixKeys)} can't be null");
+                throw new ArgumentException("ClientCert and ClientKey must be supplied together.", nameof(etcdOptions));
             }
 
             _etcdOptions = etcdOptions;
-            _etcdClient = new EtcdClient(etcdOptions.ConnectionString,
-                caCert: _etcdOptions.CaCert,
-                clientCert: _etcdOptions.ClientCert,
-                clientKey: _etcdOptions.ClientKey,
-                publicRootCa: _etcdOptions.PublicRootCa);
+            var endpoints = etcdOptions.ConnectionString.Split(',', StringSplitOptions.TrimEntries);
+            var useTls = etcdOptions.PublicRootCa || !string.IsNullOrWhiteSpace(etcdOptions.CaCert)
+                || !string.IsNullOrWhiteSpace(etcdOptions.ClientCert)
+                || endpoints.Any(endpoint => endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+            var connectionString = string.Join(",", endpoints.Select(WithDefaultPort));
 
-            if (!string.IsNullOrEmpty(_etcdOptions.Username) && !string.IsNullOrEmpty(_etcdOptions.Password))
+            try
             {
-                var authRes = _etcdClient.Authenticate(new AuthenticateRequest { Name = _etcdOptions.Username, Password = _etcdOptions.Password });
+                _etcdClient = useTls
+                    ? new EtcdClient(connectionString, configureSslOptions: ConfigureSslOptions)
+                    : new EtcdClient(connectionString);
 
-                _headers = new Metadata
+                if (!string.IsNullOrEmpty(etcdOptions.Username) && !string.IsNullOrEmpty(etcdOptions.Password))
                 {
-                    { "Authorization", authRes.Token }
+                    _etcdClient.SetCredentials(etcdOptions.Username, etcdOptions.Password);
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private static string WithDefaultPort(string endpoint)
+        {
+            // dotnet-etcd now uses HTTP(S) default ports for URLs. Keep 2379 for existing configurations.
+            if (Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+                && endpoint.TrimEnd('/').Equals($"{uri.Scheme}://{uri.Host}", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{uri.Scheme}://{uri.Host}:2379";
+            }
+
+            return endpoint;
+        }
+
+        private void ConfigureSslOptions(SslClientAuthenticationOptions ssl)
+        {
+            if (!_etcdOptions.PublicRootCa && !string.IsNullOrWhiteSpace(_etcdOptions.CaCert))
+            {
+                _certificates.ImportFromPem(_etcdOptions.CaCert);
+                if (_certificates.Count == 0)
+                {
+                    throw new ArgumentException("CaCert must contain a PEM certificate.", nameof(EtcdOptions.CaCert));
+                }
+
+                ssl.CertificateChainPolicy = new X509ChainPolicy
+                {
+                    TrustMode = X509ChainTrustMode.CustomRootTrust,
+                    RevocationMode = ssl.CertificateRevocationCheckMode
                 };
+                ssl.CertificateChainPolicy.CustomTrustStore.AddRange(_certificates);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_etcdOptions.ClientCert))
+            {
+                var client = X509Certificate2.CreateFromPem(_etcdOptions.ClientCert, _etcdOptions.ClientKey);
+                _certificates.Add(client);
+                ssl.ClientCertificates = new X509CertificateCollection { client };
             }
         }
 
         public IDictionary<string, string> GetConfig()
         {
-            var dict = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var data = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var env = _etcdOptions.Env ?? string.Empty;
 
             foreach (var prefixKey in _etcdOptions.PrefixKeys)
             {
-                var fullPrefixKey = $"{_etcdOptions.Env}{prefixKey}";
-
-                var kvs = _etcdClient.GetRange(fullPrefixKey, _headers).Kvs;
-
-                foreach (var item in kvs)
+                var fullPrefixKey = env + prefixKey;
+                foreach (var item in _etcdClient.GetRange(fullPrefixKey).Kvs)
                 {
                     var key = item.Key.ToStringUtf8();
-                    var val = item.Value.ToStringUtf8();
-
-                    if (_etcdOptions.KeyMode == EtcdConfigrationKeyMode.Json)
+                    var configKey = _etcdOptions.KeyMode switch
                     {
-                        key = $"{prefixKey}:{key.Replace(fullPrefixKey, string.Empty).Replace("/", ":")}";
-                    }
-                    else if (_etcdOptions.KeyMode == EtcdConfigrationKeyMode.RemovePrefix)
-                    {
-                        key = key.Replace(fullPrefixKey, string.Empty);
-                    }
-                    else
-                    {
-                        key = key.Replace(_etcdOptions.Env, string.Empty);
-                    }
-
-                    if (dict.ContainsKey(key))
-                    {
-                        dict[key] = val;
-                    }
-                    else
-                    {
-                        dict.TryAdd(key, val);
-                    }
+                        EtcdConfigrationKeyMode.Json => $"{prefixKey}:{key[fullPrefixKey.Length..].Replace('/', ':')}",
+                        EtcdConfigrationKeyMode.RemovePrefix => key[fullPrefixKey.Length..],
+                        _ => key[env.Length..]
+                    };
+                    data[configKey] = item.Value.ToStringUtf8();
                 }
             }
 
-            return dict;
+            return data;
         }
 
         public void Watch(IConfigrationWatcher watcher)
         {
-            Task.Run(() =>
+            var keys = _etcdOptions.PrefixKeys.Select(prefix => _etcdOptions.Env + prefix).ToArray();
+            _etcdClient.WatchRange(keys, response =>
             {
-                var keys = _etcdOptions.PrefixKeys;
-
-                if (!string.IsNullOrEmpty(_etcdOptions.Env))
+                if (response.Events.Count > 0)
                 {
-                    keys = _etcdOptions.PrefixKeys.Select(prefixKey => $"{ _etcdOptions.Env }{prefixKey}").ToList();
-                }
-
-                try
-                {
-                    _etcdClient.WatchRange(keys.ToArray(), (WatchResponse response) =>
-                    {
-                        if (response.Events.Count > 0)
-                        {
-                            watcher.FireChange();
-                        }
-                    }, _headers);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine(ex.Message + Environment.NewLine + ex.StackTrace);
+                    watcher.FireChange();
                 }
             });
         }
 
-        #region Dispose
-
-        bool _disposed;
         protected void Dispose(bool disposing)
         {
-            if (_disposed)
-                return;
-
-            if (disposing)
+            if (!disposing || _disposed)
             {
-                _etcdClient.Dispose();
+                return;
             }
 
             _disposed = true;
+            _etcdClient?.Dispose();
+            foreach (var certificate in _certificates)
+            {
+                certificate.Dispose();
+            }
         }
 
         public void Dispose()
@@ -135,11 +147,5 @@ namespace Etcd.Configuration
             Dispose(true);
             GC.SuppressFinalize(this);
         }
-
-        ~EtcdConfigurationRepository()
-        {
-            Dispose(false);
-        }
-        #endregion
     }
 }
